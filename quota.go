@@ -132,7 +132,9 @@ func (q *quotaCache) getWithCredential(identity string, credential quotaCredenti
 			}
 			if now.Sub(entry.ExpiredSince) < expiredCredentialGrace {
 				entry.Next = now.Add(expiredCredentialRetry)
-				entry.Message = "Access token expired; waiting for the host to refresh it."
+				if entry.Failures == 0 {
+					entry.Message = "Access token expired; waiting for the host to refresh it."
+				}
 				q.persist()
 			} else {
 				entry.ExpiredSince = time.Time{}
@@ -307,26 +309,19 @@ func hydrateAccount(a quotaAccount) quotaAccount {
 	return a
 }
 
-// credentialFor reads the access token and its expiry from the credential the
-// host supplied. Only a digest of the token leaves this function.
+// credentialFor reads the access token and its expiry from a.Storage, the same
+// credential providerQuotaHTTP sends. Without Storage the read fetches the
+// token itself, so the credential is unknown. Only a digest of the token
+// leaves this function.
 func credentialFor(a quotaAccount) quotaCredential {
 	var stored struct {
 		AccessToken string `json:"access_token"`
 		Expired     string `json:"expired"`
 	}
-	if len(a.Storage) > 0 {
-		_ = json.Unmarshal(a.Storage, &stored)
+	if len(a.Storage) == 0 || json.Unmarshal(a.Storage, &stored) != nil || stored.AccessToken == "" {
+		return quotaCredential{}
 	}
-	if stored.AccessToken == "" {
-		stored.AccessToken, _ = a.Metadata["access_token"].(string)
-	}
-	if stored.Expired == "" {
-		stored.Expired, _ = a.Metadata["expired"].(string)
-	}
-	var c quotaCredential
-	if stored.AccessToken != "" {
-		c.Fingerprint = digest(a.Provider + "|" + stored.AccessToken)
-	}
+	c := quotaCredential{Fingerprint: digest(a.Provider + "|" + stored.AccessToken)}
 	if when, e := time.Parse(time.RFC3339, strings.TrimSpace(stored.Expired)); e == nil {
 		c.Expires = when
 	}

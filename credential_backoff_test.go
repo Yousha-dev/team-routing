@@ -21,8 +21,8 @@ func TestCredentialForReadsTokenDigestAndExpiry(t *testing.T) {
 		t.Fatal("different token or missing expiry not distinguished")
 	}
 	fromMetadata := credentialFor(quotaAccount{Provider: "claude", Metadata: map[string]any{"access_token": "secret-token", "expired": "2026-11-29T17:16:44+02:00"}})
-	if fromMetadata != c {
-		t.Fatal("metadata credential differs from storage credential")
+	if fromMetadata != (quotaCredential{}) {
+		t.Fatal("credential taken from metadata, which the quota read does not send")
 	}
 }
 
@@ -177,5 +177,35 @@ func TestExpiredCredentialSurfacesRejectionAfterGrace(t *testing.T) {
 	}
 	if got := entry.Next.Sub(now); got != 15*time.Minute {
 		t.Fatalf("rejection backoff %v", got)
+	}
+}
+
+func TestExpiredCredentialGraceRestartsAfterValidToken(t *testing.T) {
+	now := time.Now()
+	q := &quotaCache{Entries: map[string]*quotaEntry{}, Now: func() time.Time { return now }}
+	calls := 0
+	fetch := func() (snapshot, error) { calls++; return fixtureQuota(), nil }
+	q.getWithCredential("a", quotaCredential{Fingerprint: "one", Expires: now.Add(-time.Second)}, time.Minute, fetch)
+	now = now.Add(expiredCredentialRetry)
+	q.getWithCredential("a", quotaCredential{Fingerprint: "two", Expires: now.Add(time.Hour)}, time.Minute, fetch)
+	if calls != 1 {
+		t.Fatal("valid token not read")
+	}
+	now = now.Add(2 * time.Hour)
+	q.getWithCredential("a", quotaCredential{Fingerprint: "two", Expires: now.Add(-time.Second)}, time.Minute, fetch)
+	if calls != 1 {
+		t.Fatal("old grace period carried over to a later expiry")
+	}
+}
+
+func TestExpiredSkipKeepsSignInMessage(t *testing.T) {
+	now := time.Now()
+	q := &quotaCache{Entries: map[string]*quotaEntry{}, Now: func() time.Time { return now }}
+	stuck := quotaCredential{Fingerprint: "old", Expires: now.Add(-time.Hour)}
+	q.getWithCredential("a", quotaCredential{Fingerprint: "old"}, time.Minute, func() (snapshot, error) { return snapshot{}, &quotaProblem{Code: 401} })
+	now = now.Add(16 * time.Minute)
+	q.getWithCredential("a", stuck, time.Minute, func() (snapshot, error) { t.Fatal("read during grace"); return snapshot{}, nil })
+	if got := q.Entries["a"].Message; got != "Quota authentication rejected; check account sign-in." {
+		t.Fatalf("message %q", got)
 	}
 }
