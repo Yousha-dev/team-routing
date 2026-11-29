@@ -40,8 +40,11 @@ type quotaEntry struct {
 	Message  string
 	// RejectedCredential is the fingerprint of the access token that the
 	// provider last rejected with 401/403. A different token ends that backoff.
-	RejectedCredential string        `json:",omitempty"`
-	Busy               chan struct{} `json:"-"`
+	RejectedCredential string `json:",omitempty"`
+	// ExpiredSince is when reads started being skipped for an expired token.
+	// It is not persisted, so a restart starts a new grace period.
+	ExpiredSince time.Time     `json:"-"`
+	Busy         chan struct{} `json:"-"`
 }
 
 // quotaCredential describes the access token a quota read would use. An empty
@@ -54,6 +57,11 @@ type quotaCredential struct {
 // expiredCredentialRetry is how soon a read skipped for an expired token is
 // tried again, giving the host time to refresh the token.
 const expiredCredentialRetry = 30 * time.Second
+
+// expiredCredentialGrace bounds how long reads are skipped for an expired
+// token. After it, one real read runs, so a host that never refreshes the
+// token surfaces as a rejected sign-in instead of looking healthy.
+const expiredCredentialGrace = 5 * time.Minute
 
 type quotaCache struct {
 	sync.Mutex
@@ -114,10 +122,21 @@ func (q *quotaCache) getWithCredential(identity string, credential quotaCredenti
 				entry.Next = now
 			}
 		}
-		if !now.Before(entry.nextRead(ttl, now)) && entry.Busy == nil && !credential.Expires.IsZero() && !now.Before(credential.Expires) {
-			entry.Next = now.Add(expiredCredentialRetry)
-			entry.Message = "Access token expired; waiting for the host to refresh it."
-			q.persist()
+		expired := !credential.Expires.IsZero() && !now.Before(credential.Expires)
+		if !expired {
+			entry.ExpiredSince = time.Time{}
+		}
+		if expired && !now.Before(entry.nextRead(ttl, now)) && entry.Busy == nil {
+			if entry.ExpiredSince.IsZero() {
+				entry.ExpiredSince = now
+			}
+			if now.Sub(entry.ExpiredSince) < expiredCredentialGrace {
+				entry.Next = now.Add(expiredCredentialRetry)
+				entry.Message = "Access token expired; waiting for the host to refresh it."
+				q.persist()
+			} else {
+				entry.ExpiredSince = time.Time{}
+			}
 		}
 		if now.Before(entry.nextRead(ttl, now)) {
 			q.Hits++

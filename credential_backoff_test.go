@@ -156,3 +156,26 @@ func TestColdStartRecoversSoonAfterHostRefresh(t *testing.T) {
 		t.Fatal("expired token counted as a failure")
 	}
 }
+
+func TestExpiredCredentialSurfacesRejectionAfterGrace(t *testing.T) {
+	now := time.Now()
+	q := &quotaCache{Entries: map[string]*quotaEntry{}, Now: func() time.Time { return now }}
+	calls := 0
+	rejected := func() (snapshot, error) { calls++; return snapshot{}, &quotaProblem{Code: 401} }
+	stuck := quotaCredential{Fingerprint: "old", Expires: now.Add(-time.Hour)}
+	start := now
+	for ; now.Sub(start) < expiredCredentialGrace; now = now.Add(expiredCredentialRetry) {
+		q.getWithCredential("a", stuck, time.Minute, rejected)
+	}
+	if calls != 0 {
+		t.Fatalf("read %d times during grace", calls)
+	}
+	q.getWithCredential("a", stuck, time.Minute, rejected)
+	entry := q.Entries["a"]
+	if calls != 1 || entry.Failures != 1 || entry.Message != "Quota authentication rejected; check account sign-in." {
+		t.Fatalf("never-refreshed token hidden: calls=%d failures=%d message=%q", calls, entry.Failures, entry.Message)
+	}
+	if got := entry.Next.Sub(now); got != 15*time.Minute {
+		t.Fatalf("rejection backoff %v", got)
+	}
+}
