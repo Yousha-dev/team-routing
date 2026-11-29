@@ -38,8 +38,31 @@ type quotaEntry struct {
 	Checked  time.Time `json:"-"`
 	Failures int
 	Message  string
-	Busy     chan struct{} `json:"-"`
+	// RejectedCredential is the fingerprint of the access token that the
+	// provider last rejected with 401/403. A different token ends that backoff.
+	RejectedCredential string `json:",omitempty"`
+	// ExpiredSince is when reads started being skipped for an expired token.
+	// It is not persisted, so a restart starts a new grace period.
+	ExpiredSince time.Time     `json:"-"`
+	Busy         chan struct{} `json:"-"`
 }
+
+// quotaCredential describes the access token a quota read would use. An empty
+// Fingerprint or a zero Expires means the value is unknown.
+type quotaCredential struct {
+	Fingerprint string
+	Expires     time.Time
+}
+
+// expiredCredentialRetry is how soon a read skipped for an expired token is
+// tried again, giving the host time to refresh the token.
+const expiredCredentialRetry = 30 * time.Second
+
+// expiredCredentialGrace bounds how long reads are skipped for an expired
+// token. After it, one real read runs, so a host that never refreshes the
+// token surfaces as a rejected sign-in instead of looking healthy.
+const expiredCredentialGrace = 5 * time.Minute
+
 type quotaCache struct {
 	sync.Mutex
 	Entries        map[string]*quotaEntry
@@ -80,6 +103,9 @@ func (q *quotaCache) persist() {
 	}
 }
 func (q *quotaCache) get(identity string, ttl time.Duration, fetch func() (snapshot, error)) (snapshot, error) {
+	return q.getWithCredential(identity, quotaCredential{}, ttl, fetch)
+}
+func (q *quotaCache) getWithCredential(identity string, credential quotaCredential, ttl time.Duration, fetch func() (snapshot, error)) (snapshot, error) {
 	for {
 		q.Lock()
 		q.load()
@@ -90,6 +116,30 @@ func (q *quotaCache) get(identity string, ttl time.Duration, fetch func() (snaps
 		}
 		now := q.Now()
 		entry.Checked = now
+		if entry.RejectedCredential != "" && credential.Fingerprint != "" && credential.Fingerprint != entry.RejectedCredential && entry.Busy == nil {
+			entry.RejectedCredential = ""
+			if entry.Next.After(now) {
+				entry.Next = now
+			}
+		}
+		expired := !credential.Expires.IsZero() && !now.Before(credential.Expires)
+		if !expired {
+			entry.ExpiredSince = time.Time{}
+		}
+		if expired && !now.Before(entry.nextRead(ttl, now)) && entry.Busy == nil {
+			if entry.ExpiredSince.IsZero() {
+				entry.ExpiredSince = now
+			}
+			if now.Sub(entry.ExpiredSince) < expiredCredentialGrace {
+				entry.Next = now.Add(expiredCredentialRetry)
+				if entry.Failures == 0 {
+					entry.Message = "Access token expired; waiting for the host to refresh it."
+				}
+				q.persist()
+			} else {
+				entry.ExpiredSince = time.Time{}
+			}
+		}
 		if now.Before(entry.nextRead(ttl, now)) {
 			q.Hits++
 			cached, message := entry.Quota, entry.Message
@@ -123,6 +173,7 @@ func (q *quotaCache) get(identity string, ttl time.Duration, fetch func() (snaps
 			entry.Quota = result
 			entry.Failures = 0
 			entry.Message = ""
+			entry.RejectedCredential = ""
 			entry.Next = now.Add(ttl)
 			for _, g := range result.Groups {
 				for _, b := range g.Buckets {
@@ -144,6 +195,7 @@ func (q *quotaCache) get(identity string, ttl time.Duration, fetch func() (snaps
 				} else if p.Code == 401 || p.Code == 403 {
 					delay = 15 * time.Minute
 					entry.Message = "Quota authentication rejected; check account sign-in."
+					entry.RejectedCredential = credential.Fingerprint
 				}
 				if p.Retry > delay {
 					delay = p.Retry
@@ -256,6 +308,25 @@ func hydrateAccount(a quotaAccount) quotaAccount {
 	}
 	return a
 }
+
+// credentialFor reads the access token and its expiry from a.Storage, the same
+// credential providerQuotaHTTP sends. Without Storage the read fetches the
+// token itself, so the credential is unknown. Only a digest of the token
+// leaves this function.
+func credentialFor(a quotaAccount) quotaCredential {
+	var stored struct {
+		AccessToken string `json:"access_token"`
+		Expired     string `json:"expired"`
+	}
+	if len(a.Storage) == 0 || json.Unmarshal(a.Storage, &stored) != nil || stored.AccessToken == "" {
+		return quotaCredential{}
+	}
+	c := quotaCredential{Fingerprint: digest(a.Provider + "|" + stored.AccessToken)}
+	if when, e := time.Parse(time.RFC3339, strings.TrimSpace(stored.Expired)); e == nil {
+		c.Expires = when
+	}
+	return c
+}
 func monitoredQuota(a quotaAccount) (snapshot, error) {
 	a = hydrateAccount(a)
 	p, e := readPolicy()
@@ -270,7 +341,7 @@ func monitoredQuota(a quotaAccount) (snapshot, error) {
 	}
 	monitor.Aliases[a.ID] = identity
 	monitor.Unlock()
-	result, e := monitor.get(identity, ttl, func() (snapshot, error) { return fetchProviderQuota(a, providerQuotaHTTP) })
+	result, e := monitor.getWithCredential(identity, credentialFor(a), ttl, func() (snapshot, error) { return fetchProviderQuota(a, providerQuotaHTTP) })
 	result = normalizeQuotaSnapshot(a.Provider, result)
 	if !result.At.IsZero() {
 		state.Lock()
