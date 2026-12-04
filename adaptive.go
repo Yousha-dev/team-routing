@@ -63,6 +63,14 @@ func sameQuotaWindow(a, b time.Time) bool {
 	// A real five-hour/weekly reset moves much farther than this tolerance.
 	return math.Abs(a.Sub(b).Seconds()) <= quotaResetJitterSeconds
 }
+
+// pendingSelectionTTL bounds how long an unconfirmed pick counts as active.
+// The engine calls request.intercept_after in-process right after the pick, so
+// a confirmed selection leaves Pending within milliseconds. A pick abandoned
+// before that (for example a credential rejected while preparing the request)
+// would otherwise inflate that account's concurrency for every retry.
+const pendingSelectionTTL = 10 * time.Second
+
 func reserveSelection(meta map[string]any, id string, now time.Time) {
 	selection, _ := meta["selection_id"].(string)
 	if selection == "" {
@@ -96,6 +104,9 @@ func trackRequest(method string, raw []byte) (any, error) {
 	traffic.Lock()
 	defer traffic.Unlock()
 	if method == "request.complete" {
+		if selection, ok := r.Metadata["selection_id"].(string); ok {
+			delete(traffic.Pending, selection)
+		}
 		if prior, ok := traffic.Active[r.RequestID]; ok {
 			completed := r.CompletedAt
 			if completed.IsZero() {
@@ -145,7 +156,7 @@ func activeCounts(now time.Time) map[string]int {
 		}
 	}
 	for k, r := range traffic.Pending {
-		if now.Sub(r.At) > time.Minute {
+		if now.Sub(r.At) > pendingSelectionTTL {
 			delete(traffic.Pending, k)
 		} else {
 			counts[r.Auth]++
