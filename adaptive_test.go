@@ -117,3 +117,39 @@ func TestAdaptiveLifecycleTracking(t *testing.T) {
 		t.Fatal("completion accounting")
 	}
 }
+
+func TestAbortedSelectionReleasesPendingSlot(t *testing.T) {
+	traffic.Lock()
+	traffic.Active = map[string]activeRequest{}
+	traffic.Pending = map[string]activeRequest{}
+	traffic.Unlock()
+	defer func() {
+		traffic.Lock()
+		traffic.Active = map[string]activeRequest{}
+		traffic.Pending = map[string]activeRequest{}
+		traffic.Unlock()
+	}()
+	now := time.Now()
+	// A pick the engine abandons before request.intercept_after (for example a
+	// credential rejected while preparing the request) must not hold a
+	// concurrency slot for long: request.intercept_after runs in-process
+	// immediately after the pick.
+	reserveSelection(map[string]any{"selection_id": "abandoned"}, "a", now)
+	if activeCounts(now.Add(time.Second))["a"] != 1 {
+		t.Fatal("fresh selection not reserved")
+	}
+	if activeCounts(now.Add(15 * time.Second))["a"] != 0 {
+		t.Fatal("abandoned selection held a concurrency slot past its TTL")
+	}
+	// A request that completes without request.intercept_after releases its
+	// pending selection immediately.
+	reserveSelection(map[string]any{"selection_id": "rejected"}, "b", now)
+	raw, _ := json.Marshal(map[string]any{"RequestID": "r", "Outcome": "error", "StatusCode": 503,
+		"Metadata": map[string]any{"selection_id": "rejected"}})
+	if _, err := trackRequest("request.complete", raw); err != nil {
+		t.Fatal(err)
+	}
+	if activeCounts(now.Add(time.Second))["b"] != 0 {
+		t.Fatal("completed request kept its pending selection")
+	}
+}
